@@ -1,30 +1,39 @@
 // swift-tools-version: 6.2
 
 import PackageDescription
+import Foundation
 
-let pjLibraries = [
-    "pjsua-aarch64-apple-darwin27.0.0",
-    "pjsip-ua-aarch64-apple-darwin27.0.0",
-    "pjsip-simple-aarch64-apple-darwin27.0.0",
-    "pjsip-aarch64-apple-darwin27.0.0",
-    "pjmedia-codec-aarch64-apple-darwin27.0.0",
-    "pjmedia-videodev-aarch64-apple-darwin27.0.0",
-    "pjmedia-audiodev-aarch64-apple-darwin27.0.0",
-    "pjmedia-aarch64-apple-darwin27.0.0",
-    "pjnath-aarch64-apple-darwin27.0.0",
-    "pjlib-util-aarch64-apple-darwin27.0.0",
-    "pj-aarch64-apple-darwin27.0.0",
-    "srtp-aarch64-apple-darwin27.0.0",
-    "resample-aarch64-apple-darwin27.0.0",
-    "gsmcodec-aarch64-apple-darwin27.0.0",
-    "speex-aarch64-apple-darwin27.0.0",
-    "ilbccodec-aarch64-apple-darwin27.0.0",
-    "g7221codec-aarch64-apple-darwin27.0.0",
-    "yuv-aarch64-apple-darwin27.0.0",
-    "webrtc-aarch64-apple-darwin27.0.0",
-    "ssl",
-    "crypto",
-]
+let pjLibraryDirectory = "/opt/homebrew/opt/pjproject/lib"
+
+// Homebrew's archive names include the Darwin version used to build PJSIP.
+// Read that suffix from the installed pjsua archive instead of pinning an OS version.
+func installedPJLibraries() -> [String] {
+    let files: [String]
+    do {
+        files = try FileManager.default.contentsOfDirectory(atPath: pjLibraryDirectory)
+    } catch {
+        fatalError("Cannot read PJSIP libraries at \(pjLibraryDirectory). Run `brew install pjproject`. \(error)")
+    }
+    let archives = files.filter { $0.hasPrefix("libpjsua-") && $0.hasSuffix(".a") }.sorted()
+    guard archives.count == 1, let archive = archives.first else {
+        fatalError("Expected one libpjsua-*.a in \(pjLibraryDirectory), found: \(archives)")
+    }
+    let suffix = String(archive.dropFirst("libpjsua".count).dropLast(".a".count))
+    let libraries = [
+        "pjsua", "pjsip-ua", "pjsip-simple", "pjsip",
+        "pjmedia-codec", "pjmedia-videodev", "pjmedia-audiodev", "pjmedia",
+        "pjnath", "pjlib-util", "pj", "srtp", "resample", "gsmcodec",
+        "speex", "ilbccodec", "g7221codec", "yuv", "webrtc",
+    ].map { $0 + suffix }
+    let installedFiles = Set(files)
+    let missing = libraries.filter { !installedFiles.contains("lib\($0).a") }
+    guard missing.isEmpty else {
+        fatalError("Missing PJSIP archives in \(pjLibraryDirectory): \(missing). Reinstall pjproject.")
+    }
+    return libraries + ["ssl", "crypto"]
+}
+
+let pjLibraries = installedPJLibraries()
 
 let package = Package(
     name: "IPPhone",
@@ -50,7 +59,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L/opt/homebrew/opt/pjproject/lib",
+                    "-L\(pjLibraryDirectory)",
                     "-L/opt/homebrew/opt/openssl@4/lib",
                 ]),
                 .unsafeFlags(["/opt/homebrew/opt/opus/lib/libopus.a"]),

@@ -17,6 +17,11 @@ swift test
 swift run IPPhoneApp
 ```
 
+PJSIPのリンク対象名は、`/opt/homebrew/opt/pjproject/lib` にある
+`libpjsua-*.a` から自動取得します。Homebrewの更新でライブラリ名に含まれる
+Darwinバージョンが変わっても、`Package.swift` の変更は不要です。
+必要なアーカイブが見つからない場合は、パッケージの読み込み時にエラーを表示します。
+
 デバッグ用の `.build/debug/IPPhoneApp` にもマイク利用理由を埋め込んでいます。
 初回通話時に macOS のマイク許可を求められたら許可してください。
 
