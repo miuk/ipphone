@@ -15,12 +15,18 @@
 #include <pjsip/sip_transport_tls.h>
 #include <pjsip_ua.h>
 #include <CoreAudio/CoreAudio.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct DTMFInjectPort {
     pjmedia_port base;
+    os_unfair_lock source_lock;
+    bool blocked, play_music;
+    uint8_t *music;
+    size_t length, offset;
     pjmedia_port *stream_port;
     pjmedia_port *tone_generator;
     pjmedia_port *feedback_generator;
@@ -83,6 +89,9 @@ struct IPPJSIPEndpoint {
     bool offer_opus, offer_pcmu, prefer_opus, accept_opus, accept_pcmu;
     char media_codec[64];
     bool muted;
+    bool local_hold, remote_hold, hold_pending;
+    pj_int32_t hold_cseq;
+    char hold_error[128];
     bool telephone_event_available;
     IPPJSIPMediaState media_state;
     char media_message[256];
@@ -227,13 +236,29 @@ static bool build_local_contact(const IPPJSIPEndpoint *endpoint, const pj_str_t 
 
 static pj_status_t dtmf_inject_put_frame(pjmedia_port *port, pjmedia_frame *frame) {
     DTMFInjectPort *injector = (DTMFInjectPort *)port;
-    if (pjmedia_tonegen_is_busy(injector->tone_generator)) {
+    os_unfair_lock_lock(&injector->source_lock);
+    if (injector->blocked) {
+        os_unfair_lock_unlock(&injector->source_lock);
+        return PJ_SUCCESS;
+    }
+    if (injector->play_music) {
+        for (size_t i = 0; i < frame->size;) {
+            size_t n = PJ_MIN(frame->size - i, injector->length - injector->offset);
+            memcpy((uint8_t *)frame->buf + i, injector->music + injector->offset, n);
+            injector->offset = (injector->offset + n) % injector->length;
+            i += n;
+        }
+        frame->type = PJMEDIA_FRAME_TYPE_AUDIO;
+    } else if (pjmedia_tonegen_is_busy(injector->tone_generator)) {
         pj_status_t status = pjmedia_port_get_frame(injector->tone_generator, frame);
         if (status != PJ_SUCCESS) {
+            os_unfair_lock_unlock(&injector->source_lock);
             return status;
         }
     }
-    return pjmedia_port_put_frame(injector->stream_port, frame);
+    pj_status_t result = pjmedia_port_put_frame(injector->stream_port, frame);
+    os_unfair_lock_unlock(&injector->source_lock);
+    return result;
 }
 
 static pj_status_t dtmf_inject_get_frame(pjmedia_port *port, pjmedia_frame *frame) {
@@ -325,6 +350,9 @@ static void destroy_media(IPPJSIPEndpoint *endpoint) {
         && endpoint->dtmf_inject_port->feedback_generator != NULL) {
         pjmedia_port_destroy(endpoint->dtmf_inject_port->feedback_generator);
     }
+    if (endpoint->dtmf_inject_port) free(endpoint->dtmf_inject_port->music);
+    endpoint->local_hold = endpoint->remote_hold = endpoint->hold_pending = false;
+    endpoint->hold_error[0] = 0;
     endpoint->dtmf_inject_port = NULL;
     if (endpoint->media_transport_started) {
         pjmedia_transport_media_stop(endpoint->media_transport);
@@ -453,6 +481,171 @@ static int matching_event_payload(const pjmedia_sdp_media *media, unsigned clock
     return -1;
 }
 
+// Decode before sending the offer. The audio callback only copies PCM.
+static bool load_music(DTMFInjectPort *port, const char *path) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
+    if (!url) return false;
+    ExtAudioFileRef file = NULL;
+    OSStatus result = ExtAudioFileOpenURL(url, &file);
+    CFRelease(url);
+    if (result != noErr) return false;
+
+    UInt32 channels = PJMEDIA_PIA_CCNT(&port->base.info);
+    AudioStreamBasicDescription format = {
+        .mSampleRate = PJMEDIA_PIA_SRATE(&port->base.info),
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mFramesPerPacket = 1, .mChannelsPerFrame = channels, .mBitsPerChannel = 16,
+        .mBytesPerFrame = channels * 2, .mBytesPerPacket = channels * 2
+    };
+    result = ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(format), &format);
+    UInt32 used = 0, capacity = 0;
+    uint8_t *pcm = NULL;
+    while (result == noErr) {
+        if (used == capacity) {
+            if (capacity >= 64 * 1024 * 1024) { result = kAudio_ParamError; break; }
+            capacity += 256 * 1024;
+            void *larger = realloc(pcm, capacity);
+            if (!larger) { result = kAudio_MemFullError; break; }
+            pcm = larger;
+        }
+        AudioBufferList buffers = {1, {{channels, capacity - used, pcm + used}}};
+        UInt32 frames = (capacity - used) / format.mBytesPerFrame;
+        result = ExtAudioFileRead(file, &frames, &buffers);
+        if (!frames) break;
+        used += frames * format.mBytesPerFrame;
+    }
+    ExtAudioFileDispose(file);
+    if (result != noErr || !used) { free(pcm); return false; }
+    os_unfair_lock_lock(&port->source_lock);
+    uint8_t *old = port->music;
+    port->music = pcm;
+    port->length = used;
+    port->offset = 0;
+    os_unfair_lock_unlock(&port->source_lock);
+    free(old);
+    return true;
+}
+
+static pjmedia_dir audio_direction(const pjmedia_sdp_session *sdp) {
+    if (!sdp || !sdp->media_count || !sdp->media[0]->desc.port) return PJMEDIA_DIR_NONE;
+    const pjmedia_sdp_media *m = sdp->media[0];
+    for (int level = 0; level < 2; ++level) {
+        unsigned count = level ? sdp->attr_count : m->attr_count;
+        for (unsigned i = 0; i < count; ++i) {
+            const pj_str_t *name = level ? &sdp->attr[i]->name : &m->attr[i]->name;
+            if (!pj_stricmp2(name, "inactive")) return PJMEDIA_DIR_NONE;
+            if (!pj_stricmp2(name, "sendonly")) return PJMEDIA_DIR_ENCODING;
+            if (!pj_stricmp2(name, "recvonly")) return PJMEDIA_DIR_DECODING;
+            if (!pj_stricmp2(name, "sendrecv")) return PJMEDIA_DIR_ENCODING_DECODING;
+        }
+    }
+    return PJMEDIA_DIR_ENCODING_DECODING;
+}
+
+static void set_direction(pj_pool_t *pool, pjmedia_sdp_session *sdp, const char *name) {
+    pjmedia_sdp_media *m = sdp->media[0];
+    const char *directions[] = {"sendrecv", "sendonly", "recvonly", "inactive"};
+    for (unsigned i = 0; i < PJ_ARRAY_SIZE(directions); ++i) {
+        pjmedia_sdp_attr_remove_all(&sdp->attr_count, sdp->attr, directions[i]);
+        pjmedia_sdp_media_remove_all_attr(m, directions[i]);
+    }
+    pjmedia_sdp_media_add_attr(m, pjmedia_sdp_attr_create(pool, name, NULL));
+}
+
+bool ip_pjsip_local_hold(const IPPJSIPEndpoint *e) { return e && e->local_hold; }
+bool ip_pjsip_remote_hold(const IPPJSIPEndpoint *e) { return e && e->remote_hold; }
+bool ip_pjsip_hold_pending(const IPPJSIPEndpoint *e) { return e && e->hold_pending; }
+const char *ip_pjsip_hold_error(const IPPJSIPEndpoint *e) { return e->hold_error; }
+
+// While the re-INVITE is in flight, never pass microphone frames through.
+// A rejected resume keeps the current hold source intact.
+static void set_hold_pending(IPPJSIPEndpoint *e, bool pending) {
+    e->hold_pending = pending;
+    DTMFInjectPort *port = e->dtmf_inject_port;
+    if (port && !e->local_hold) {
+        os_unfair_lock_lock(&port->source_lock);
+        port->blocked = pending || e->remote_hold;
+        os_unfair_lock_unlock(&port->source_lock);
+    }
+}
+
+bool ip_pjsip_toggle_hold(IPPJSIPEndpoint *e, bool inactive, const char *path) {
+    if (!e || !path) return false;
+    pjsip_inv_session *inv = e->invite_session;
+    const pjmedia_sdp_session *local = NULL;
+    if (!inv || inv->state != PJSIP_INV_STATE_CONFIRMED || inv->invite_tsx ||
+        !e->dtmf_inject_port || e->hold_pending || e->remote_hold ||
+        pjmedia_sdp_neg_get_state(inv->neg) != PJMEDIA_SDP_NEG_STATE_DONE ||
+        pjmedia_sdp_neg_get_active_local(inv->neg, &local) != PJ_SUCCESS) {
+        snprintf(e->hold_error, sizeof(e->hold_error), "Call is not ready for hold or resume.");
+        return false;
+    }
+    if (!e->local_hold && !load_music(e->dtmf_inject_port, path)) {
+        snprintf(e->hold_error, sizeof(e->hold_error), "Cannot load hold music. Check the file or use the default.");
+        return false;
+    }
+    pjmedia_sdp_session *offer = pjmedia_sdp_session_clone(inv->pool_prov, local);
+    ++offer->origin.version;
+    set_direction(inv->pool_prov, offer, e->local_hold ? "sendrecv" : inactive ? "inactive" : "sendonly");
+    pjsip_tx_data *request = NULL;
+    e->hold_error[0] = 0;
+    pj_status_t status = pjsip_inv_reinvite(inv, NULL, offer, &request);
+    if (status == PJ_SUCCESS) {
+        e->hold_cseq = PJSIP_MSG_CSEQ_HDR(request->msg)->cseq;
+        set_hold_pending(e, true);
+        status = pjsip_inv_send_msg(inv, request);
+    }
+    if (status != PJ_SUCCESS) {
+        set_hold_pending(e, false);
+        snprintf(e->hold_error, sizeof(e->hold_error), "Cannot send re-INVITE (%d)", status);
+        return false;
+    }
+    return true;
+}
+
+static void invite_transaction(pjsip_inv_session *inv, pjsip_transaction *tsx, pjsip_event *event) {
+    PJ_UNUSED_ARG(event);
+    IPPJSIPEndpoint *e = active_endpoint;
+    if (e && e->invite_session == inv && e->hold_pending && tsx->role == PJSIP_ROLE_UAC &&
+        tsx->method.id == PJSIP_INVITE_METHOD && tsx->cseq == e->hold_cseq && tsx->status_code >= 300) {
+        set_hold_pending(e, false);
+        snprintf(e->hold_error, sizeof(e->hold_error), "Hold change failed (SIP %d)", tsx->status_code);
+    }
+}
+
+static void update_direction(IPPJSIPEndpoint *e, pjsip_inv_session *inv) {
+    const pjmedia_sdp_session *remote = NULL;
+    if (!e->dtmf_inject_port || pjmedia_sdp_neg_get_active_remote(inv->neg, &remote) != PJ_SUCCESS) return;
+    pjmedia_dir dir = audio_direction(remote);
+    bool remote_answer = pjmedia_sdp_neg_was_answer_remote(inv->neg);
+    if (e->hold_pending && remote_answer) {
+        e->hold_pending = false;
+        if (!e->local_hold && (dir == PJMEDIA_DIR_DECODING || dir == PJMEDIA_DIR_NONE)) {
+            e->local_hold = true;
+        } else if (e->local_hold && dir == PJMEDIA_DIR_ENCODING_DECODING) {
+            e->local_hold = false;
+        } else {
+            snprintf(e->hold_error, sizeof(e->hold_error), "Unexpected SDP direction in answer");
+        }
+    }
+    e->remote_hold = !e->local_hold && (dir == PJMEDIA_DIR_ENCODING || dir == PJMEDIA_DIR_NONE);
+    DTMFInjectPort *port = e->dtmf_inject_port;
+    os_unfair_lock_lock(&port->source_lock);
+    // Some peers return recvonly even for inactive. Only music may be sent.
+    port->play_music = e->local_hold && remote_answer && dir == PJMEDIA_DIR_DECODING;
+    port->blocked = e->remote_hold || ((e->local_hold || e->hold_pending) && !port->play_music);
+    if (port->blocked || (e->muted && !port->play_music))
+        pjmedia_stream_pause(e->media_stream, PJMEDIA_DIR_ENCODING);
+    else
+        pjmedia_stream_resume(e->media_stream, PJMEDIA_DIR_ENCODING);
+    if (e->local_hold || !(dir & PJMEDIA_DIR_ENCODING))
+        pjmedia_stream_pause(e->media_stream, PJMEDIA_DIR_DECODING);
+    else
+        pjmedia_stream_resume(e->media_stream, PJMEDIA_DIR_DECODING);
+    os_unfair_lock_unlock(&port->source_lock);
+}
+
 static void start_media(IPPJSIPEndpoint *endpoint, pjsip_inv_session *invite) {
     if (endpoint->media_stream != NULL || invite->neg == NULL) {
         return;
@@ -525,6 +718,8 @@ static void start_media(IPPJSIPEndpoint *endpoint, pjsip_inv_session *invite) {
     endpoint->tx_event_clock = endpoint->telephone_event_available ? event_clock : 0;
     endpoint->event_timestamp_initialized = false;
 
+    // Keep both halves available across direction-only re-INVITEs.
+    info.dir = PJMEDIA_DIR_ENCODING_DECODING;
     status = pjmedia_stream_create(
         endpoint->media_endpoint,
         endpoint->call_pool,
@@ -610,6 +805,7 @@ static void start_media(IPPJSIPEndpoint *endpoint, pjsip_inv_session *invite) {
         );
     }
     if (status == PJ_SUCCESS) {
+        update_direction(endpoint, invite);
         status = pjmedia_snd_port_connect(endpoint->sound_port, &endpoint->dtmf_inject_port->base);
     }
     if (status != PJ_SUCCESS) {
@@ -754,7 +950,16 @@ static pjmedia_sdp_session *create_audio_sdp(
     if (pjmedia_sdp_parse(endpoint->call_pool, sdp_text, (pj_size_t)length, &sdp) != PJ_SUCCESS) {
         return NULL;
     }
-    if (answering) { limit_answer_event_clock(endpoint->call_pool, sdp, offer); }
+    if (answering && offer && offer->media_count) {
+        limit_answer_event_clock(endpoint->call_pool, sdp, offer);
+        pjmedia_dir dir = audio_direction(offer);
+        if (endpoint->local_hold || dir == PJMEDIA_DIR_NONE)
+            set_direction(endpoint->call_pool, sdp, "inactive");
+        else if (dir == PJMEDIA_DIR_ENCODING)
+            set_direction(endpoint->call_pool, sdp, "recvonly");
+        else if (dir == PJMEDIA_DIR_DECODING)
+            set_direction(endpoint->call_pool, sdp, "sendonly");
+    }
     return sdp;
 }
 
@@ -839,6 +1044,11 @@ static void invite_rx_offer(
     }
     pjmedia_sdp_session *answer = create_audio_sdp(endpoint, endpoint->rtp_port, true, true, offer);
     if (answer != NULL) {
+        const pjmedia_sdp_session *old = NULL;
+        if (pjmedia_sdp_neg_get_active_local(invite->neg, &old) == PJ_SUCCESS) {
+            answer->origin.id = old->origin.id;
+            answer->origin.version = old->origin.version + 1;
+        }
         pjsip_inv_set_sdp_answer(invite, answer);
     }
 }
@@ -848,11 +1058,17 @@ static void invite_media_update(pjsip_inv_session *invite, pj_status_t status) {
     if (endpoint == NULL || endpoint->invite_session != invite) {
         return;
     }
+    if (status != PJ_SUCCESS && endpoint->media_stream) {
+        set_hold_pending(endpoint, false);
+        snprintf(endpoint->hold_error, sizeof(endpoint->hold_error), "SDP renegotiation failed");
+        return;
+    }
     if (status != PJ_SUCCESS) {
         set_media_error(endpoint, "SDP negotiation", status);
         return;
     }
-    start_media(endpoint, invite);
+    if (endpoint->media_stream) update_direction(endpoint, invite);
+    else start_media(endpoint, invite);
 }
 
 static pj_bool_t incoming_request(pjsip_rx_data *rdata) {
@@ -1170,6 +1386,7 @@ bool ip_pjsip_endpoint_start(
     invite_callbacks.on_state_changed = &invite_state_changed;
     invite_callbacks.on_new_session = &invite_new_session;
     invite_callbacks.on_rx_offer = &invite_rx_offer;
+    invite_callbacks.on_tsx_state_changed = &invite_transaction;
     invite_callbacks.on_media_update = &invite_media_update;
     status = pjsip_inv_usage_init(endpoint->sip_endpoint, &invite_callbacks);
     if (status != PJ_SUCCESS) {
@@ -1690,6 +1907,7 @@ bool ip_pjsip_endpoint_set_muted(IPPJSIPEndpoint *endpoint, bool muted) {
     if (endpoint == NULL || endpoint->media_stream == NULL) {
         return false;
     }
+    if (endpoint->local_hold || endpoint->remote_hold || endpoint->hold_pending) return false;
     pj_status_t status = muted
         ? pjmedia_stream_pause(endpoint->media_stream, PJMEDIA_DIR_ENCODING)
         : pjmedia_stream_resume(endpoint->media_stream, PJMEDIA_DIR_ENCODING);
@@ -1740,6 +1958,7 @@ bool ip_pjsip_endpoint_send_dtmf(
     int error_buffer_length
 ) {
     if (endpoint == NULL || endpoint->media_stream == NULL
+        || endpoint->local_hold || endpoint->remote_hold || endpoint->hold_pending
         || endpoint->media_state != IP_PJSIP_MEDIA_ACTIVE) {
         copy_error(error_buffer, error_buffer_length, "DTMF requires an active audio call");
         return false;

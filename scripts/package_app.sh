@@ -20,6 +20,7 @@ swift build -c release --disable-sandbox
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIRECTORY" "$FRAMEWORKS_DIRECTORY" "$RESOURCES_DIRECTORY/Licenses"
 
+cp -R ".build/release/IPPhone_IPPhoneCore.bundle" "$RESOURCES_DIRECTORY/"
 install -m 755 ".build/release/IPPhoneApp" "$MACOS_DIRECTORY/IPPhoneApp"
 install -m 644 "Distribution/Info.plist" "$CONTENTS_DIRECTORY/Info.plist"
 install -m 644 "Distribution/THIRD_PARTY_NOTICES.md" "$RESOURCES_DIRECTORY/THIRD_PARTY_NOTICES.md"

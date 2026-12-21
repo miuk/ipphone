@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import Testing
 @testable import IPPhoneCore
 
@@ -753,6 +754,10 @@ struct SIPEndpointTests {
             usleep(10_000)
         }
         #expect(endpoint.mediaState == .active(codec: codec == .opus ? "opus/48000" : "PCMU/8000"))
+        if eventClockRate == 0 {
+            try verifyHold(endpoint: endpoint, settings: settings, receiver: receiver, rtpReceiver: rtpReceiver,
+                           port: port, serverPort: serverPort, sdp: sdp, header: header)
+        }
         let matchingClock = eventClockRate == (codec == .opus ? 48_000 : 8_000)
         let accepts8kEventForOpus = codec == .opus && eventClockRate == 8_000
         let usesTelephoneEvent = matchingClock || accepts8kEventForOpus
@@ -795,6 +800,117 @@ struct SIPEndpointTests {
                 #expect(delta < UInt32(eventClockRate))
             }
             previousEventTimestamp = timestamp
+        }
+    }
+
+    private func verifyHold(
+        endpoint: SIPEndpoint, settings: SIPSettings, receiver: Int32, rtpReceiver: Int32,
+        port: UInt16, serverPort: Int, sdp: String, header: (String) throws -> String
+    ) throws {
+        try #require(try receiveMessage(descriptor: receiver).hasPrefix("ACK "))
+        var options = settings
+        var version = 1
+        func renegotiate(_ offer: String, _ answer: String) throws {
+            endpoint.toggleHold(settings: options)
+            try #require(endpoint.holdPending, "\(endpoint.holdError)")
+            let request = try receiveMessage(descriptor: receiver)
+            #expect(request.contains("a=\(offer)\r\n"))
+            let fields = request.components(separatedBy: "\r\n").filter {
+                ["Via:", "From:", "To:", "Call-ID:", "CSeq:"].contains(where: $0.hasPrefix)
+            }
+            version += 1
+            let body = sdp.replacingOccurrences(of: "o=- 1 1 ", with: "o=- 1 \(version) ") + "a=\(answer)\r\n"
+            let reply = (["SIP/2.0 200 OK"] + fields + [
+                "Contact: <sip:1002@127.0.0.1:\(serverPort)>",
+                "Content-Type: application/sdp", "Content-Length: \(body.utf8.count)", "", body
+            ]).joined(separator: "\r\n")
+            try sendUDP(Array(reply.utf8), descriptor: receiver, to: port)
+            for _ in 0..<10 where endpoint.holdPending { endpoint.poll(); usleep(5_000) }
+            try #require(try receiveMessage(descriptor: receiver).hasPrefix("ACK "))
+            try #require(!endpoint.holdPending && endpoint.holdError.isEmpty, "\(endpoint.holdError)")
+            #expect(endpoint.localHold == (offer != "sendrecv"))
+        }
+        func checkRTP(_ sending: Bool) {
+            var packet = [UInt8](repeating: 0, count: 2048)
+            func read() -> Int {
+                packet.withUnsafeMutableBytes { recv(rtpReceiver, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+            }
+            while read() > 0 {}
+            usleep(180_000)
+            let count = read()
+            #expect((count > 12) == sending)
+            if count > 12 && endpoint.localHold && packet[1] & 0x7f == 0 {
+                let audio = packet[12..<count]
+                if options.holdMusicPath == nil {
+                    #expect(Set(audio).count > 4)
+                } else {
+                    // A two-sample waveform must repeat across the entire PCMU packet.
+                    #expect(audio.count == 160)
+                    #expect(Array(audio) == Array(repeating: [UInt8(0x80), 0x00], count: 80).flatMap { $0 })
+                }
+            }
+        }
+        options.holdMusicPath = "/missing/hold-music.wav"
+        endpoint.toggleHold(settings: options)
+        #expect(!endpoint.holdError.isEmpty && !endpoint.holdActiveOrPending)
+        options.holdMusicPath = nil
+        endpoint.toggleHold(settings: options)
+        try #require(endpoint.holdPending)
+        let rejected = try receiveMessage(descriptor: receiver)
+        let headers = rejected.components(separatedBy: "\r\n").filter {
+            ["Via:", "From:", "To:", "Call-ID:", "CSeq:"].contains(where: $0.hasPrefix)
+        }
+        let failure = (["SIP/2.0 488 Not Acceptable Here"] + headers +
+                       ["Content-Length: 0", "", ""]).joined(separator: "\r\n")
+        try sendUDP(Array(failure.utf8), descriptor: receiver, to: port)
+        for _ in 0..<10 where endpoint.holdPending { endpoint.poll(); usleep(5_000) }
+        try #require(try receiveMessage(descriptor: receiver).hasPrefix("ACK "))
+        #expect(!endpoint.holdActiveOrPending && !endpoint.holdError.isEmpty)
+        checkRTP(true)
+
+        let music = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        // Mono 8 kHz signed PCM, alternating +32767 and -32768.
+        let wav = Data(Array("RIFF".utf8) + [40, 0, 0, 0] + Array("WAVEfmt ".utf8))
+            + Data([16, 0, 0, 0, 1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0])
+            + Data("data".utf8) + Data([4, 0, 0, 0, 255, 127, 0, 128])
+        try wav.write(to: music)
+        defer { try? FileManager.default.removeItem(at: music) }
+        for method in HoldMethod.allCases {
+            options.holdMusicPath = method == .inactive && sdp.contains("PCMU") ? music.path : nil
+            options.holdMethod = method
+            for direction in ["recvonly", "inactive"] {
+                let muted = method == .sendonly
+                endpoint.setMuted(muted)
+                try renegotiate(method.rawValue, direction)
+                checkRTP(direction == "recvonly")
+                try renegotiate("sendrecv", "sendrecv")
+                #expect(endpoint.isMuted == muted)
+                checkRTP(!muted)
+                endpoint.setMuted(false)
+            }
+        }
+        for (offer, answer) in [("sendonly", "recvonly"), ("inactive", "inactive"), ("sendrecv", "sendrecv")] {
+            version += 1
+            let body = sdp.replacingOccurrences(of: "o=- 1 1 ", with: "o=- 1 \(version) ") + "a=\(offer)\r\n"
+            let target = "sip:1001@127.0.0.1:\(port)"
+            let dialog = try [header("To").replacingOccurrences(of: "To:", with: "From:") + ";tag=test-answer",
+                              header("From").replacingOccurrences(of: "From:", with: "To:"), header("Call-ID"),
+                              "Contact: <sip:1002@127.0.0.1:\(serverPort)>", "Max-Forwards: 70"]
+            func sendRequest(_ method: String, _ content: String) throws {
+                let request = (["\(method) \(target) SIP/2.0",
+                                "Via: SIP/2.0/UDP 127.0.0.1:\(serverPort);branch=z9hG4bK\(method)\(version)"] +
+                               dialog + ["CSeq: \(version) \(method)", "Content-Type: application/sdp",
+                                         "Content-Length: \(content.utf8.count)", "", content]).joined(separator: "\r\n")
+                try sendUDP(Array(request.utf8), descriptor: receiver, to: port)
+                for _ in 0..<5 { endpoint.poll(); usleep(5_000) }
+            }
+            try sendRequest("INVITE", body)
+            var reply = try receiveMessage(descriptor: receiver)
+            if reply.hasPrefix("SIP/2.0 100") { reply = try receiveMessage(descriptor: receiver) }
+            try #require(reply.contains("a=\(answer)\r\n"), "\(reply)")
+            try sendRequest("ACK", "")
+            #expect(endpoint.remoteHold == (offer != "sendrecv"))
+            checkRTP(offer == "sendrecv")
         }
     }
 

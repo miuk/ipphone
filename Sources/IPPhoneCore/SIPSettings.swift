@@ -9,6 +9,10 @@ public enum SIPTransport: String, Codable, CaseIterable, Identifiable, Sendable 
     public var defaultPort: Int { self == .tls ? 5061 : 5060 }
 }
 
+public enum HoldMethod: String, Codable, CaseIterable, Sendable {
+    case sendonly, inactive
+}
+
 public enum DTMFMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case telephoneEvent = "telephone-event"
     case inBand = "in-band"
@@ -67,6 +71,8 @@ public struct SIPSettings: Codable, Equatable, Sendable {
     public var rtpPortStart: Int
     public var rtpPortEnd: Int
     public var outboundProxy: String
+    public var holdMethod: HoldMethod?
+    public var holdMusicPath: String?
     public var audioInputDeviceIndex: Int?
     public var audioOutputDeviceIndex: Int?
 

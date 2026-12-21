@@ -89,6 +89,11 @@ public final class SIPEndpoint: ObservableObject {
     @Published public private(set) var registrationState: SIPRegistrationState = .unregistered
     @Published public private(set) var callState: SIPCallState = .idle
     @Published public private(set) var mediaState: SIPMediaState = .idle
+    @Published public private(set) var localHold = false
+    @Published public private(set) var remoteHold = false
+    @Published public private(set) var holdPending = false
+    @Published public private(set) var holdError = ""
+    public var holdActiveOrPending: Bool { localHold || remoteHold || holdPending }
     @Published public private(set) var isMuted = false
     @Published public private(set) var rtpStatistics = RTPStatistics()
     @Published public private(set) var telephoneEventAvailable = false
@@ -371,6 +376,24 @@ public final class SIPEndpoint: ObservableObject {
         logStore?.append(.info, category: "Call", "Call termination initiated")
     }
 
+    public func toggleHold(settings: SIPSettings) {
+        guard let handle else { return }
+        let path = settings.holdMusicPath ?? Bundle.module.path(forResource: "menuette", ofType: "wav") ?? ""
+        ip_pjsip_toggle_hold(handle.rawValue, settings.holdMethod == .inactive, path)
+        updateHold(handle.rawValue)
+    }
+
+    private func updateHold(_ handle: OpaquePointer) {
+        let local = ip_pjsip_local_hold(handle)
+        let remote = ip_pjsip_remote_hold(handle)
+        let pending = ip_pjsip_hold_pending(handle)
+        let error = String(cString: ip_pjsip_hold_error(handle))
+        if localHold != local { localHold = local }
+        if remoteHold != remote { remoteHold = remote }
+        if holdPending != pending { holdPending = pending }
+        if holdError != error { holdError = error }
+    }
+
     public func setMuted(_ muted: Bool) {
         guard let handle, ip_pjsip_endpoint_set_muted(handle.rawValue, muted) else { return }
         isMuted = muted
@@ -466,6 +489,7 @@ public final class SIPEndpoint: ObservableObject {
     }
 
     private func updateMediaState(handle: OpaquePointer) {
+        updateHold(handle)
         let bridgeState = ip_pjsip_endpoint_media_state(handle)
         let message = String(cString: ip_pjsip_endpoint_media_message(handle))
         let newState: SIPMediaState
@@ -547,6 +571,10 @@ public final class SIPEndpoint: ObservableObject {
         }
         ip_pjsip_endpoint_stop(handle.rawValue)
         self.handle = nil
+        localHold = false
+        remoteHold = false
+        holdPending = false
+        holdError = ""
         state = .stopped
         registrationState = .unregistered
         callState = .idle

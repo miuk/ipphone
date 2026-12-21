@@ -32,7 +32,7 @@ Darwinバージョンが変わっても、`Package.swift` の変更は不要で�
 | 画面 | 表示・操作 |
 | --- | --- |
 | Phone | PJSIPバージョン、Endpoint状態、Local SIP IP、Server、Address of Record、Registration状態。Endpointの起動・停止、登録・登録解除。 |
-| Calls | Call／Media状態、着番号入力、Call／Hang Up／Mute（ミュート中はUnmute）。着信時のAnswer／Reject。Mediaが有効な間のRTP統計とDTMFダイヤルパッド。 |
+| Calls | Call／Media状態、着番号入力、Call／Hang Up／Hold／Resume／Mute（ミュート中はUnmute）。着信時のAnswer／Reject。Mediaが有効な間のRTP統計とDTMFダイヤルパッド。 |
 | Settings | SIP Server、Account、Media、TLSの設定とSave。入力検証結果と保存エラーの表示。 |
 | Logs | アプリ内ログの閲覧、Copyによるクリップボードへのエクスポート、Clearによる消去。 |
 
@@ -54,6 +54,19 @@ Callsの着番号入力欄の横にある **History** から、発信操作で�
 「RTP」にTX／RX／Lostのパケット数とJitter（μs）を表示します。
 無音中もTX件数が増えることを確認できます。Mediaに失敗が表示された場合は、
 その内容と通話相手のSDP、および**Logs**を確認してください。
+
+### 保留
+
+**Calls → Hold** で保留し、**Resume** で解除します。**Settings → Hold** で
+保留方法（既定は `sendonly`）と WAV ファイルを選択し、**Save** で保存できます。
+**Use Default** で同梱の `menuette.wav` に戻ります。指定したファイルはパスで保存し、
+保留開始時に読み込みます。読み込めない場合や変換後の PCM が 64 MiB 以上の場合は、
+エラーを表示して通話を継続します。
+
+- `sendonly` と `inactive` のどちらで保留しても、相手が `recvonly` を返せば保留音を繰り返し送信し、`inactive` を返せば RTP 送信を停止します。後者の offer に対する `recvonly` は規格外の相手向けの互換動作です。
+- 相手からの `sendonly` には `recvonly`、`inactive` には `inactive` で応答します。相手が保留を解除すると `sendrecv` に戻ります。
+- 保留中と交渉中はミュート操作と DTMF を無効にします。保留前のミュート設定は解除後も維持されます。
+- 保留と解除は同一の RTP 宛先・コーデックでの方向変更を想定しています。
 
 ### コーデック設定
 

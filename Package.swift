@@ -83,7 +83,8 @@ let package = Package(
         ),
         .target(
             name: "IPPhoneCore",
-            dependencies: ["CPJSIPBridge"]
+            dependencies: ["CPJSIPBridge"],
+            resources: [.copy("menuette.wav")]
         ),
         .executableTarget(
             name: "IPPhoneApp",

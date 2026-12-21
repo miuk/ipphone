@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import IPPhoneCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct IPPhoneApp: App {
@@ -261,7 +262,20 @@ private struct CallView: View {
                     Button(endpoint.isMuted ? "Unmute" : "Mute") {
                         endpoint.setMuted(!endpoint.isMuted)
                     }
-                    .disabled(!isMediaActive)
+                    .disabled(!isMediaActive || endpoint.holdActiveOrPending)
+                    Button(endpoint.localHold ? "Resume" : "Hold") {
+                        endpoint.toggleHold(settings: settingsStore.settings)
+                    }
+                    .disabled(!isMediaActive || endpoint.holdPending || endpoint.remoteHold || !isConnected)
+                }
+                if endpoint.holdPending {
+                    Text(endpoint.localHold ? "Resuming…" : "Placing call on hold…")
+                } else if endpoint.remoteHold || endpoint.localHold {
+                    Label(endpoint.remoteHold ? "On hold by peer" : "On hold", systemImage: "pause.circle")
+                        .foregroundStyle(.orange)
+                }
+                if !endpoint.holdError.isEmpty {
+                    Text(endpoint.holdError).foregroundStyle(.red)
                 }
                 if isMediaActive {
                     LabeledContent(
@@ -284,6 +298,7 @@ private struct CallView: View {
                                 }
                             }
                         }
+                        .disabled(endpoint.holdActiveOrPending)
                         if !dtmfStatus.isEmpty {
                             Text(dtmfStatus).font(.caption).foregroundStyle(.secondary)
                         }
@@ -328,9 +343,13 @@ private struct CallView: View {
         switch endpoint.mediaState {
         case .idle: "Idle"
         case .starting: "Starting…"
-        case let .active(codec): "\(codec) send/receive"
+        case let .active(codec): endpoint.holdActiveOrPending ? codec : "\(codec) send/receive"
         case let .failed(message): "Failed: \(message)"
         }
+    }
+
+    private var isConnected: Bool {
+        if case .connected = endpoint.callState { true } else { false }
     }
 
     private var isMediaActive: Bool {
@@ -461,6 +480,26 @@ private struct SettingsView: View {
                 TextField("SIP domain (optional)", text: $store.settings.sipDomain)
                 TextField("Display name", text: $store.settings.displayName)
                 TextField("REGISTER expiration (seconds)", value: $store.settings.registrationExpiration, format: .number)
+            }
+
+            Section("Hold") {
+                Picker("Method", selection: Binding(
+                    get: { store.settings.holdMethod ?? .sendonly },
+                    set: { store.settings.holdMethod = $0 }
+                )) {
+                    ForEach(HoldMethod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                LabeledContent("Music") {
+                    Text(store.settings.holdMusicPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "menuette.wav (default)")
+                        .lineLimit(1)
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.wav]
+                        if panel.runModal() == .OK { store.settings.holdMusicPath = panel.url?.path }
+                    }
+                    Button("Use Default") { store.settings.holdMusicPath = nil }
+                        .disabled(store.settings.holdMusicPath == nil)
+                }
             }
 
             Section("Media") {

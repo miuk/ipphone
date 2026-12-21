@@ -154,6 +154,12 @@ const char *ip_pjsip_endpoint_remote_uri(const IPPJSIPEndpoint *endpoint);
 
 IPPJSIPMediaState ip_pjsip_endpoint_media_state(const IPPJSIPEndpoint *endpoint);
 const char *ip_pjsip_endpoint_media_message(const IPPJSIPEndpoint *endpoint);
+bool ip_pjsip_toggle_hold(IPPJSIPEndpoint *endpoint, bool inactive, const char *path);
+bool ip_pjsip_local_hold(const IPPJSIPEndpoint *endpoint);
+bool ip_pjsip_remote_hold(const IPPJSIPEndpoint *endpoint);
+bool ip_pjsip_hold_pending(const IPPJSIPEndpoint *endpoint);
+const char *ip_pjsip_hold_error(const IPPJSIPEndpoint *endpoint);
+
 bool ip_pjsip_endpoint_set_muted(IPPJSIPEndpoint *endpoint, bool muted);
 bool ip_pjsip_endpoint_is_muted(const IPPJSIPEndpoint *endpoint);
 uint32_t ip_pjsip_endpoint_rtp_tx_packets(const IPPJSIPEndpoint *endpoint);
